@@ -1,0 +1,135 @@
+name: Build GameGuard Zygisk
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Path zip source di repo (kosongkan = cari otomatis)"
+        required: false
+        default: ""
+  push:
+    branches: [main, master]
+    paths:
+      - "*.zip"
+      - "**/*.zip"
+      - ".github/workflows/build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      ZIP_INPUT: ${{ github.event.inputs.zip_path }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install tool dasar
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends unzip zip curl
+
+      - name: Cari dan ekstrak zip source
+        id: src
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP=""
+          if [ -n "${ZIP_INPUT:-}" ]; then
+            ZIP="$ZIP_INPUT"
+          else
+            # ambil zip pertama yang memang berisi proyek (ada settings.gradle.kts)
+            while IFS= read -r z; do
+              NAMES=$(unzip -Z1 "$z" 2>/dev/null || true)
+              if grep -q 'settings\.gradle\.kts' <<< "$NAMES"; then
+                ZIP="$z"
+                break
+              fi
+            done < <(find . -maxdepth 3 -type f -iname '*.zip' \
+                       -not -path './.git/*' -not -path './work/*' | sort)
+          fi
+
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::Zip source tidak ditemukan. Taruh zip di repo atau isi input zip_path."
+            exit 1
+          fi
+          echo "Memakai zip: $ZIP"
+
+          rm -rf work
+          mkdir work
+          unzip -q "$ZIP" -d work
+
+          SETTINGS=$(find work -maxdepth 3 -name settings.gradle.kts | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::settings.gradle.kts tidak ada di dalam zip."
+            exit 1
+          fi
+          ROOT=$(dirname "$SETTINGS")
+          echo "Root proyek: $ROOT"
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK, NDK, CMake
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "cmake;3.22.1" \
+            "ndk;26.1.10909125"
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Unduh zygisk.hpp (header resmi Zygisk API)
+        working-directory: ${{ steps.src.outputs.root }}
+        run: |
+          mkdir -p jni
+          if [ ! -s jni/zygisk.hpp ]; then
+            curl -fsSL --retry 3 --retry-delay 2 -o jni/zygisk.hpp \
+              https://raw.githubusercontent.com/topjohnwu/zygisk-module-sample/master/module/jni/zygisk.hpp
+          fi
+          grep -q ZYGISK_API_VERSION jni/zygisk.hpp
+
+      - name: Build module zip
+        working-directory: ${{ steps.src.outputs.root }}
+        run: gradle buildModuleZip --no-daemon --stacktrace
+
+      - name: Cek isi zip hasil build
+        working-directory: ${{ steps.src.outputs.root }}
+        run: |
+          set -e
+          OUT=$(ls build/dist/*.zip | head -n 1)
+          echo "Hasil: $OUT"
+          unzip -l "$OUT"
+          NAMES=$(unzip -Z1 "$OUT")
+          for f in module.prop customize.sh service.sh classes.dex zygisk/arm64-v8a.so webroot/index.html; do
+            grep -qx "$f" <<< "$NAMES" || { echo "::error::$f tidak ada di zip hasil"; exit 1; }
+          done
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gameguard-zygisk
+          path: ${{ steps.src.outputs.root }}/build/dist/*.zip
+          if-no-files-found: error
